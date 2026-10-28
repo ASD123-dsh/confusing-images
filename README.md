@@ -6,6 +6,24 @@
 
 **v0.8.0：** 全新墨蓝与青绿工作台，左侧集中设置、右侧素材与双图预览，批量结果以数字卡片展示。文件列表支持横向滚动、完整路径复制、空格勾选，处理期间统一锁定选择。保留 v0.7.1 的连续逐层还原和停止批量统计修复，以及原有八种算法和 PNG 兼容能力。
 
+## 下载
+
+**[下载 Windows EXE · v0.8.0](https://github.com/ASD123-dsh/confusing-images/releases/download/v0.8.0/ConfusingImages-0.8.0.exe)** · [查看更新说明](https://github.com/ASD123-dsh/confusing-images/releases/tag/v0.8.0) · [SHA256 校验文件](https://github.com/ASD123-dsh/confusing-images/releases/download/v0.8.0/ConfusingImages-0.8.0.exe.sha256)
+
+单文件程序，约 29.7 MiB，下载后直接运行，无需安装 Python 或 Java。普通用户选择上方 EXE 即可；Release 中的 `Source code` 压缩包用于源码开发。
+
+## 界面预览
+
+以下为 v0.8.0 的实际界面截图，使用自绘示例图片。
+
+**单图处理：** 左侧集中设置，右侧并排查看输入图片与处理结果。
+
+![v0.8.0 单图工作台：设置侧栏与混淆前后双图预览](doc/images/v0.8.0-single.png)
+
+**批量处理：** 勾选待处理图片，完成后查看已保存、失败、未处理及未校验数量。
+
+![v0.8.0 批量工作台：可勾选图片列表与处理结果统计](doc/images/v0.8.0-batch.png)
+
 ## 功能
 
 - 中文图形界面，输入/结果双图预览。

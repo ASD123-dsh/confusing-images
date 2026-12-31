@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -142,6 +143,29 @@ class UpstreamTests(unittest.TestCase):
             for height in range(1, 19):
                 path = upstream._gilbert_positions(width, height, None)
                 self.assertEqual(sorted(path.tolist()), list(range(width * height)))
+
+    def test_gilbert_v080_large_paths(self) -> None:
+        """用 v0.8.0 原实现的完整路径指纹覆盖横图、竖图与奇数边长。"""
+        cases = (
+            (503, 799, "dfc5e5b4396277c614f0827138fddc10c5cc57d776d5ec2156516c70d1da1083"),
+            (1281, 719, "6b1976d5e589b1df720ea9b51e3d68b512a1372fd88b3884bd9bfff79e21f009"),
+            (1920, 1080, "8ec0afab823a49b1526fe8cd6dc09339b0a2630ec0d53001ab580022b83b6b3a"),
+        )
+        for width, height, expected in cases:
+            path = upstream._gilbert_path_uncached(width, height, None)
+            self.assertEqual(hashlib.sha256(path.astype("<i8").tobytes()).hexdigest(), expected)
+
+    def test_gilbert_cache_respects_memory_and_recency(self) -> None:
+        """限制常驻字节数，最近复用的路径保留，超预算单图仍能处理。"""
+        with mock.patch.object(upstream, "_PATH_CACHE_BYTES", 512), mock.patch.dict(upstream._gilbert_cache):
+            upstream._gilbert_cache.clear()
+            first = upstream._gilbert_positions(8, 8, None)
+            upstream._gilbert_positions(7, 8, None)
+            self.assertIs(upstream._gilbert_positions(8, 8, None), first)
+            self.assertFalse(first.flags.writeable)
+            upstream._gilbert_positions(8, 7, None)
+            self.assertEqual(upstream._gilbert_positions(32, 32, None).size, 1024)
+            self.assertEqual(list(upstream._gilbert_cache), [(8, 8), (8, 7)])
 
     def test_java_reference_vectors(self) -> None:
         """用实际原 Java 源码生成的固定指纹检测 Python 兼容性回归。"""

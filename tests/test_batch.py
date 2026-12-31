@@ -47,6 +47,77 @@ class BatchTests(unittest.TestCase):
         plan = batch.collect_images(self.root)
         self.assertFalse(plan.output_directory.exists())
 
+    def test_video_shortcut_keeps_renamed_images(self) -> None:
+        """视频头不交给图片插件，改后缀和无后缀的完整混淆 PNG 仍可识别并还原。"""
+        (self.root / "movie.MP4").write_bytes(b"\x00\x00\x00\x18ftypisom" + bytes(12))
+        (self.root / "movie.mpg").write_bytes(b"\x00\x00\x01\xba" + bytes(32))
+        original = Image.new("RGBA", (37, 15), "#99887766")
+        saved = core.save_png(core.scramble_image(original, algorithm="tomato"), self.root / "old.png")
+        saved.rename(self.root / "old.mp4")
+        (self.root / "no_ext").write_bytes((self.root / "old.mp4").read_bytes())
+        with mock.patch.object(batch, "is_image_candidate", wraps=core.is_image_candidate) as check:
+            plan = batch.collect_images(self.root)
+        self.assertEqual({call.args[0].name for call in check.call_args_list}, {"old.mp4", "no_ext"})
+        self.assertEqual(plan.videos_skipped, 2)
+        result = batch.run_batch(plan, inverse=True)
+        self.assertEqual((result.succeeded, result.failed, result.videos_skipped), (2, 0, 2))
+        for _, target in result.outputs:
+            self.assertEqual(core.load_image(result.output_directory / target).tobytes(), original.tobytes())
+
+    def test_batch_fast_and_standard_save(self) -> None:
+        """两种无损压缩都保留参数和像素，进度含速度及剩余时间。"""
+        self.write_image("a.jpg")
+        self.write_image("b.png")
+        plan = batch.collect_images(self.root)
+        for fast in (True, False):
+            report = mock.Mock()
+            with mock.patch.object(batch, "save_png", wraps=core.save_png) as save:
+                result = batch.run_batch(plan, fast_png=fast, progress=report)
+            self.assertEqual([call.kwargs["fast"] for call in save.call_args_list], [fast, fast])
+            self.assertGreater(result.average_speed, 0)
+            self.assertIn("预计剩余", report.call_args_list[0].args[1])
+            self.assertNotIn("预计剩余", report.call_args.args[1])
+            self.assertIn("张/秒", report.call_args.args[1])
+            for source, target in result.outputs:
+                restored = core.restore_image(core.load_image(result.output_directory / target))
+                self.assertEqual(restored.tobytes(), core.load_image(self.root / source).tobytes())
+
+    def test_low_memory_serializes_decode_and_releases_on_failure(self) -> None:
+        """低内存时仅一张大图可展开，先行任务异常也应释放额度并恢复像素阈值。"""
+        self.write_image("a.png")
+        self.write_image("b.png")
+        limit = Image.MAX_IMAGE_PIXELS
+        waiting = threading.Event()
+        budget = batch._DecodeBudget()
+        original_wait = budget._condition.wait
+        first = True
+
+        def wait_for_memory() -> None:
+            """确认第二个线程在解码前等待首张图片结束。"""
+            waiting.set()
+            if not original_wait(timeout=3):
+                raise RuntimeError("内存额度没有归还")
+
+        def fail_once(*args, **kwargs) -> Image.Image:
+            """等到第二个任务开始等待再触发异常，保证并发时序可重复。"""
+            nonlocal first
+            if first:
+                first = False
+                if not waiting.wait(timeout=3):
+                    raise RuntimeError("第二张图片未等待")
+                raise MemoryError
+            return core.scramble_image(*args, **kwargs)
+
+        with mock.patch.object(batch, "_available_memory", return_value=1024), \
+             mock.patch.object(batch, "_DecodeBudget", return_value=budget), \
+             mock.patch.object(budget._condition, "wait", side_effect=wait_for_memory), \
+             mock.patch.object(batch, "scramble_image", side_effect=fail_once):
+            result = batch.run_batch(batch.collect_images(self.root), workers=2)
+        self.assertTrue(waiting.is_set())
+        self.assertEqual((result.succeeded, result.failed, budget._reserved), (1, 1, 0))
+        self.assertIn("可用内存不足", result.errors[0])
+        self.assertEqual(Image.MAX_IMAGE_PIXELS, limit)
+
     def test_hierarchy_and_source_bytes_preserved(self) -> None:
         """输出路径保留完整相对层级，输入文件逐字节不变。"""
         paths = [self.write_image("a.jpg"), self.write_image("分类/二级/b.webp")]
@@ -175,13 +246,13 @@ class BatchTests(unittest.TestCase):
         real_save = core.save_png
         attempts = []
 
-        def racing_save(image: Image.Image, path: Path, *, overwrite: bool) -> Path:
+        def racing_save(image: Image.Image, path: Path, *, overwrite: bool, fast: bool) -> Path:
             """第一次由其他进程占用目标，后续调用真实的禁止覆盖保存接口。"""
             attempts.append(path)
             if len(attempts) == 1:
                 path.write_bytes(b"created by another process")
                 raise FileExistsError(str(path))
-            return real_save(image, path, overwrite=overwrite)
+            return real_save(image, path, overwrite=overwrite, fast=fast)
 
         with mock.patch("confusing_images.batch.save_png", side_effect=racing_save):
             result = batch.run_batch(batch.collect_images(self.root), "key")

@@ -4,17 +4,17 @@
 
 一个离线运行的 Windows 图片小工具。支持从 [ObfuscationUtils](https://github.com/2195517546/ObfuscationUtils) 移植的八种算法，以及文件夹递归批量处理。
 
-**v0.8.0：** 全新墨蓝与青绿工作台，左侧集中设置、右侧素材与双图预览，批量结果以数字卡片展示。文件列表支持横向滚动、完整路径复制、空格勾选，处理期间统一锁定选择。保留 v0.7.1 的连续逐层还原和停止批量统计修复，以及原有八种算法和 PNG 兼容能力。
+**v0.9.0** 加快了 Tomato 批量处理不同尺寸图片的速度。导入混合文件夹时会跳过常见视频，处理时可查看每秒处理张数和预计剩余时间。旧版生成的完整混淆 PNG 仍可按原口令和顺序逐层还原。
 
 ## 下载
 
-**[下载 Windows EXE · v0.8.0](https://github.com/ASD123-dsh/confusing-images/releases/download/v0.8.0/ConfusingImages-0.8.0.exe)** · [查看更新说明](https://github.com/ASD123-dsh/confusing-images/releases/tag/v0.8.0) · [SHA256 校验文件](https://github.com/ASD123-dsh/confusing-images/releases/download/v0.8.0/ConfusingImages-0.8.0.exe.sha256)
+**[下载 Windows EXE · v0.9.0](https://github.com/ASD123-dsh/confusing-images/releases/download/v0.9.0/ConfusingImages-0.9.0.exe)** · [查看更新说明](https://github.com/ASD123-dsh/confusing-images/releases/tag/v0.9.0) · [SHA-256 校验文件](https://github.com/ASD123-dsh/confusing-images/releases/download/v0.9.0/ConfusingImages-0.9.0.exe.sha256)
 
 单文件程序，约 29.7 MiB，下载后直接运行，无需安装 Python 或 Java。普通用户选择上方 EXE 即可；Release 中的 `Source code` 压缩包用于源码开发。
 
 ## 界面预览
 
-以下为 v0.8.0 的实际界面截图，使用自绘示例图片。
+以下截图使用 v0.8.0 和自绘示例图片。v0.9.0 在批量模式右上方新增了「快速保存 PNG」开关。
 
 **单图处理：** 左侧集中设置，右侧并排查看输入图片与处理结果。
 
@@ -39,7 +39,7 @@
 
 ## Windows 使用
 
-双击 `ConfusingImages-0.8.0.exe`，目标电脑无需安装 Python 或 Java。旧版 EXE 保留，可自行区分版本。
+双击下载的 EXE，目标电脑无需安装 Python 或 Java。
 
 左侧设置处理方式、算法和口令；右上方选择素材，右侧工作区展示预览或文件列表。底部固定显示操作按钮、处理进度和结果状态。默认窗口 1280×840，最小 1120×760。
 
@@ -56,10 +56,10 @@
 
 ### 文件夹批量处理
 
-1. 点击 **选择文件夹**，等待扫描完成。包含其下所有子目录中的 PNG、JPG/JPEG、BMP、WebP，大小写扩展名均支持。
+1. 点击 **选择文件夹**，等待扫描完成。程序递归查找 PNG、JPG/JPEG、BMP、WebP 等静态图片。v0.9.0 会快速识别并跳过常见视频，保留可识别的无后缀图片和改了后缀的 PNG。
 2. 扫描后工作区会列出所有图片（文件名 + 相对路径），可**逐行勾选**或点击 **全选 / 全不选**。点击文件名后可在列表底部查看、选中复制完整相对路径；长列支持横向滚动，空格可切换当前行勾选。处理中禁止改变勾选。
 3. 选择 **混淆图片** 或 **还原图片**，选择算法和兼容模式，口令可留空。本工具 PNG 批量还原会逐张自动识别算法和口令要求；有口令图片使用输入的口令，无口令图片直接还原。
-4. 点击 **开始批量混淆/还原**，只处理已勾选的图片，确认图片数量、操作方向及输出路径后执行。
+4. v0.9.0 默认勾选 **快速保存 PNG**。这种无损压缩耗时较短，文件可能较大，取消勾选可使用标准压缩。单图保存仍使用标准压缩。点击 **开始批量混淆/还原**，确认勾选数量、操作方向及输出路径后执行。
 5. 结果自动保存，无需点击“保存 PNG”。完成后显示已保存、失败、未处理和未校验数量，可通过 **批量详情** 查看失败原因及输入/输出对应关系。“已保存”不等同于已正确还原。
 6. 需要停止时点击 **停止批量**：不再提交新图片，等待所有已提交任务结束，再汇总成功、失败和未校验结果；多线程下可能继续保存多张图片。已保存结果保留，未提交的图片计为未处理。点击“选择图片”可回到单图模式。
 
@@ -78,7 +78,8 @@ D:\图片\人物\二级\c.png               D:\图片\confusing_images\人物\�
 - **批量还原时请选保存混淆 PNG 的结果目录**。还原图片仍按约定保存到这次所选目录下新建的 `confusing_images`，不会覆盖混淆图。
 - 单张损坏、错误口令、不支持的动画或保存失败会计入失败后继续。未完成的文件不当成成功；详情仅保存在本次程序内存中，不生成额外日志或记录口令。
 - 批量支持**多次叠加混淆**：再次混淆含参数的 PNG 时，会把上一层参数链式保存；每次批量还原一层。继续批量还原下一层时，请重新选择本次输出目录；在原目录重复点击会重新处理同一批输入，不会自动切换到上一批结果。
-- 批量采用**多线程并行**（默认按 CPU 核数，最多 32 线程）并缓存曲线路径，Tomato 等算法大批量处理显著提速；会按线程数成倍占用内存，超大图较多时注意可用内存。开始前会使用当时扫描到的文件快照；新增文件需要重新选择文件夹扫描。
+- v0.9.0 按 CPU 核数最多同时处理 8 张图，解码前根据图片尺寸和可用内存调整并发。Tomato 路径缓存最多保留 64 种尺寸，合计不超过 128 MiB。单张超大图片仍需足够的可用内存。新增文件需要重新选择文件夹扫描。
+- 批量处理期间，底部显示每秒处理张数和预计剩余时间。速度按已完成的处理次数计算，包含失败项。图片尺寸差异较大时，剩余时间会随进度变化。
 
 ### 本工具 PNG 模式（默认）
 
@@ -162,13 +163,13 @@ Python 使用 `-X utf8`，避免旧版 Windows/pip 按 GBK 读取中文文件。
 在项目根目录用 PowerShell 7 执行：
 
 ```powershell
-pwsh -NoProfile -File .\build.ps1 -Name ConfusingImages-0.8.0
+pwsh -NoProfile -File .\build.ps1 -Name ConfusingImages-0.9.0
 ```
 
 脚本先运行回归测试，再生成图标并调用 PyInstaller。最终交付文件：
 
 ```text
-dist/ConfusingImages-0.8.0.exe
+dist/ConfusingImages-0.9.0.exe
 ```
 
 只需分发这个 EXE。PyInstaller 单文件程序启动时仍会在系统临时目录解包运行组件，首次启动可能稍慢；这不影响单文件分发。程序未签名，Windows SmartScreen 或杀毒软件可能提示，请仅运行可信来源的版本，不建议关闭安全防护。
@@ -176,7 +177,7 @@ dist/ConfusingImages-0.8.0.exe
 打包后的实际启动验证和示例生成：
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -m tools.validate_release dist\ConfusingImages-0.8.0.exe
+.\.venv\Scripts\python.exe -X utf8 -m tools.validate_release dist\ConfusingImages-0.9.0.exe
 ```
 
 该命令生成自绘测试图、混淆/还原示例、目录批量示例及测试报告，然后从隔离目录启动 EXE、截取其窗口并关闭；会短暂显示程序窗口。验证产物位于 `doc/validation/`，不提交 Git。
@@ -187,7 +188,7 @@ dist/ConfusingImages-0.8.0.exe
 .\.venv\Scripts\python.exe -X utf8 -m tools.preview_ui
 ```
 
-截图及界面报告位于 `doc/validation/ui-0.8.0/`；全部使用自绘测试素材，不读取用户图片。
+截图及界面报告按版本保存在 `build/ui-0.9.0/`，全部使用自绘测试素材，不读取用户图片。
 
 原 Java 对照验证（仅开发验证需要现有 JDK，程序本身不需要）：
 

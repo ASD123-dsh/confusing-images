@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import ctypes
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import stat
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 from typing import Callable
 
 from PIL import Image
@@ -16,6 +19,98 @@ from .core import RESTORE_NOTE, RESTORE_STATUS, is_image_candidate, load_image, 
 from .errors import ImageToolError
 
 OUTPUT_FOLDER = "confusing_images"
+_MIB = 1024 * 1024
+_VIDEO_SUFFIXES = frozenset((
+    ".mp4", ".mov", ".m4v", ".3gp", ".3g2", ".avi", ".mkv", ".webm", ".mpg", ".mpeg",
+    ".mpe", ".m2v", ".ts", ".mts", ".m2ts", ".vob", ".wmv", ".asf", ".flv", ".rm", ".rmvb",
+))
+
+
+def _video_header(path: Path) -> bool:
+    """仅探测常用视频后缀的短文件头，保留被改成视频后缀的真实图片。"""
+    if path.suffix.lower() not in _VIDEO_SUFFIXES:
+        return False
+    with path.open("rb", buffering=0) as stream:
+        header = stream.read(400)
+    if header[4:8] == b"ftyp":
+        # AVIF/HEIF 也用 ISO 媒体容器，图片品牌必须交给图片解码器识别。
+        brands = header[8:min(len(header), int.from_bytes(header[:4], "big"))]
+        if any(brand in brands for brand in (b"avif", b"avis", b"heic", b"heif", b"mif1", b"heix")):
+            return False
+        return header[8:12] in (b"isom", b"iso2", b"mp41", b"mp42", b"qt  ", b"avc1", b"M4V ") or header[8:11] == b"3gp"
+    if header.startswith(b"RIFF"):
+        return header[8:12] == b"AVI "
+    if header.startswith((b"\x1a\x45\xdf\xa3", b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3",
+                          b"\x30\x26\xb2\x75\x8e\x66\xcf\x11", b"FLV\x01", b".RMF")):
+        return True
+    return path.suffix.lower() in (".ts", ".mts", ".m2ts") and (
+        header[:377:188] == b"GGG" or header[4:389:192] == b"GGG"
+    )
+
+
+def worker_limit() -> int:
+    """自动模式限制同时打开的文件数，实际解码并发还受图片内存预算约束。"""
+    return min(8, os.cpu_count() or 1)
+
+
+class _MemoryStatus(ctypes.Structure):
+    """对应 Windows MEMORYSTATUSEX，所有内存容量均为字节。"""
+
+    _fields_ = [
+        ("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+        ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+        ("page_total", ctypes.c_uint64), ("page_available", ctypes.c_uint64),
+        ("virtual_total", ctypes.c_uint64), ("virtual_available", ctypes.c_uint64),
+        ("extended", ctypes.c_uint64),
+    ]
+
+
+def _available_memory() -> int:
+    """查询实时可用物理内存，查询失败时以保守值安排并发。"""
+    if os.name == "nt":
+        status = _MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.available
+    return 1024 * _MIB
+
+
+class _DecodeBudget:
+    """解码前按像素量预约工作内存，写盘后释放；超预算单图可独占处理。"""
+
+    def __init__(self) -> None:
+        """每批独立统计任务占用，避免因大量大图同时展开而频繁换页。"""
+        self._condition = threading.Condition()
+        self._reserved = 0
+
+    def acquire(self, width: int, height: int) -> int:
+        """为原图、输出、临时数组和补边留量，至少允许一张图推进。"""
+        padded_pixels = ((width + 31) // 32 * 32) * ((height + 31) // 32 * 32)
+        estimate = 12 * _MIB + padded_pixels * 40
+        with self._condition:
+            while self._reserved and self._reserved + estimate > _available_memory() // 2:
+                self._condition.wait()
+            self._reserved += estimate
+        return estimate
+
+    def release(self, amount: int) -> None:
+        """成功、失败和解码异常都归还额度并唤醒等待任务。"""
+        with self._condition:
+            self._reserved -= amount
+            self._condition.notify_all()
+
+
+def format_duration(seconds: float) -> str:
+    """把预计剩余时间转成分钟或小时，避免长批次只显示秒数。"""
+    if 0 < seconds < 1:
+        return "不足 1 秒"
+    minutes, seconds = divmod(math.ceil(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
 
 
 @dataclass(frozen=True)
@@ -27,6 +122,7 @@ class BatchPlan:
     files: tuple[Path, ...]
     scan_errors: tuple[str, ...] = ()
     linked_entries_skipped: int = 0
+    videos_skipped: int = 0
 
 
 @dataclass
@@ -43,6 +139,13 @@ class BatchResult:
     cancelled: bool = False
     unverified_outputs: list[tuple[Path, Path]] = field(default_factory=list)
     unverified_notes: list[str] = field(default_factory=list)
+    videos_skipped: int = 0
+    elapsed: float = 0.0
+
+    @property
+    def average_speed(self) -> float:
+        """按已完成尝试计算平均吞吐量，未完成时避免除零。"""
+        return self.completed / self.elapsed if self.elapsed > 0 else 0.0
 
     @property
     def unverified(self) -> int:
@@ -90,6 +193,8 @@ def collect_images(directory: str | Path, progress: Callable | None = None) -> B
     files = []
     errors = []
     linked = 0
+    videos = 0
+    last_update = time.monotonic()
 
     def scan_error(error: OSError) -> None:
         """记录无法扫描的目录，避免悄悄丢掉该子树。"""
@@ -112,20 +217,30 @@ def collect_images(directory: str | Path, progress: Callable | None = None) -> B
             retained.append(name)
         directories[:] = sorted(retained, key=str.casefold)
         for name in filenames:
+            now = time.monotonic()
+            if now - last_update >= 0.2:
+                _report(progress, 0.0, f"正在扫描 · 发现 {len(files):,} 张图片 · 跳过 {videos:,} 个视频")
+                last_update = now
             path = current / name
             try:
                 if _is_linklike(path):
                     linked += 1
                     continue
+                # 修复视频逐个走完整图片探测及 MPEG 被误计为损坏图片的问题。
+                if _video_header(path):
+                    videos += 1
+                    continue
                 if not is_image_candidate(path):
+                    if path.suffix.lower() in _VIDEO_SUFFIXES:
+                        videos += 1
                     continue
             except OSError as error:
                 scan_error(error)
                 continue
             files.append(path.relative_to(root))
-        _report(progress, 0.0, f"正在扫描子目录，已发现 {len(files)} 张图片")
+    _report(progress, 0.0, f"扫描完成 · 发现 {len(files):,} 张图片 · 跳过 {videos:,} 个视频")
     files.sort(key=lambda path: (str(path).casefold(), str(path)))
-    return BatchPlan(root, output, tuple(files), tuple(errors), linked)
+    return BatchPlan(root, output, tuple(files), tuple(errors), linked, videos)
 
 
 def _safe_directory(path: Path) -> None:
@@ -165,7 +280,7 @@ def _source_path(root: Path, output: Path, relative: Path) -> Path:
     return source
 
 
-def _save_numbered(image: Image.Image, parent: Path, stem: str) -> Path:
+def _save_numbered(image: Image.Image, parent: Path, stem: str, fast_png: bool) -> Path:
     """自动编号并禁止覆盖，发生并发重名时重新选择下一个编号。"""
     number = 1
     while True:
@@ -173,7 +288,7 @@ def _save_numbered(image: Image.Image, parent: Path, stem: str) -> Path:
         output = parent / name
         if not os.path.lexists(output):
             try:
-                return save_png(image, output, overwrite=False)
+                return save_png(image, output, overwrite=False, fast=fast_png)
             except FileExistsError:
                 # 修复检查后被其他进程创建同名文件时仍可能覆盖的问题。
                 pass
@@ -189,27 +304,32 @@ def _process_one(
     strength: int,
     inverse: bool,
     compatible: bool,
+    budget: _DecodeBudget,
+    fast_png: bool,
 ) -> tuple[str, Path | None, Path | None, bool, str]:
     """处理并保存单张图片，返回（状态、相对输入、相对输出、是否未校验、说明）。"""
     image = None
     transformed = None
 
-    def report_file(value: float, text: str) -> None:
-        """单张处理进度不在此线程回传，保留占位以便算法接口签名一致。"""
-        return
+    reserved = 0
+
+    def reserve(width: int, height: int) -> None:
+        """在打开图片头后、分配像素内存前取得本任务额度。"""
+        nonlocal reserved
+        reserved = budget.acquire(width, height)
 
     try:
         source = _source_path(root, output, relative)
-        image = load_image(source)
+        image = load_image(source, before_decode=reserve)
         if inverse:
-            transformed = restore_selected_image(image, password, algorithm=algorithm, manual=compatible, progress=report_file)
+            transformed = restore_selected_image(image, password, algorithm=algorithm, manual=compatible)
         elif compatible:
-            transformed = process_compatible(image, password, algorithm, False, report_file)
+            transformed = process_compatible(image, password, algorithm, False)
         else:
-            transformed = scramble_image(image, password, strength, report_file, algorithm=algorithm)
+            transformed = scramble_image(image, password, strength, algorithm=algorithm)
         parent = _output_parent(output, relative)
         _safe_directory(output)
-        saved = _save_numbered(transformed, parent, relative.stem)
+        saved = _save_numbered(transformed, parent, relative.stem, fast_png)
         unverified = transformed.info.get(RESTORE_STATUS) == "unverified"
         note = transformed.info.get(RESTORE_NOTE, "结果未校验") if unverified else ""
         return ("saved", relative, saved.relative_to(output), unverified, note)
@@ -218,10 +338,23 @@ def _process_one(
     except Exception as error:
         return ("error", relative, None, False, str(error))
     finally:
-        if transformed is not None:
-            transformed.close()
-        if image is not None:
-            image.close()
+        try:
+            if transformed is not None:
+                transformed.close()
+            if image is not None:
+                image.close()
+        finally:
+            if reserved:
+                budget.release(reserved)
+
+
+def _batch_progress(result: BatchResult, stopping: bool) -> str:
+    """用本批从开始到当前的平均速度估算剩余时间，停止后不再估计。"""
+    text = (f"已处理 {result.completed}/{result.total} · 已保存 {result.succeeded}"
+            f"（未校验 {result.unverified}）· 失败 {result.failed} · {result.average_speed:.2f} 张/秒")
+    if not stopping and result.completed < result.total and result.average_speed:
+        text += " · 预计剩余 " + format_duration((result.total - result.completed) / result.average_speed)
+    return text
 
 
 def run_batch(
@@ -235,6 +368,7 @@ def run_batch(
     progress: Callable | None = None,
     cancel_event: threading.Event | None = None,
     workers: int | None = None,
+    fast_png: bool = True,
 ) -> BatchResult:
     """多线程逐张处理并自动保存，严格还原和手动尝试分别记录，失败继续。"""
     root = plan.source_directory.resolve()
@@ -245,7 +379,7 @@ def run_batch(
         raise ImageToolError("口令必须是 UTF-8 编码后不超过 1024 字节的字符串。")
     result = BatchResult(
         root, output, len(plan.files), scan_errors=plan.scan_errors,
-        linked_entries_skipped=plan.linked_entries_skipped,
+        linked_entries_skipped=plan.linked_entries_skipped, videos_skipped=plan.videos_skipped,
     )
     if not plan.files:
         return result
@@ -253,28 +387,30 @@ def run_batch(
         result.cancelled = True
         return result
     _safe_directory(output)
-    # 默认按 CPU 核数并行；numpy/Pillow 操作会释放 GIL，多线程可真正并发提速。
-    thread_count = workers if workers is not None else max(1, min(32, (os.cpu_count() or 1)))
-    pending = list(plan.files)
-    completed = 0
+    thread_count = workers if workers is not None else worker_limit()
+    budget = _DecodeBudget()
+    # Windows 上短批次可能在同一个系统时钟刻度内结束，使用高精度计时避免误报零速度。
+    started = time.perf_counter()
+    submitted = 0
     with ThreadPoolExecutor(max_workers=thread_count, thread_name_prefix="image-batch") as executor:
-        futures = dict()
-        # 先按线程数提交首批任务，取消时不再提交后续文件。
-        initial = min(thread_count, len(pending))
-        for index in range(initial):
-            if cancel_event is not None and cancel_event.is_set():
-                result.cancelled = True
+        futures = set()
+        while futures or submitted < result.total:
+            # 停止后仅收集已经提交的任务，包括正在等待内存额度的图片。
+            while len(futures) < thread_count and submitted < result.total:
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
+                relative = plan.files[submitted]
+                futures.add(executor.submit(
+                    _process_one, root, output, relative, password, algorithm, strength,
+                    inverse, compatible, budget, fast_png,
+                ))
+                submitted += 1
+            if not futures:
                 break
-            relative = pending.pop(0)
-            futures[executor.submit(_process_one, root, output, relative, password, algorithm, strength, inverse, compatible)] = relative
-        while futures:
-            if cancel_event is not None and cancel_event.is_set():
-                result.cancelled = True
-                # 修复停止后漏记的问题：已提交任务仍会保存或失败，必须继续收集全部结果。
-            for future in as_completed(tuple(futures)):
-                futures.pop(future, None)
+            finished, futures = wait(futures, return_when=FIRST_COMPLETED)
+            for future in finished:
                 status, relative, saved_path, unverified, note = future.result()
-                completed += 1
                 if status == "saved":
                     pair = (relative, saved_path)
                     result.outputs.append(pair)
@@ -283,11 +419,7 @@ def run_batch(
                         result.unverified_notes.append(f"{relative}：{note}")
                 else:
                     result.errors.append(f"{relative}：{note}")
-                _report(progress, completed / result.total, f"已处理 {completed}/{result.total} · 已保存 {result.succeeded}（未校验 {result.unverified}）· 失败 {result.failed}")
-                if pending and (cancel_event is None or not cancel_event.is_set()):
-                    next_relative = pending.pop(0)
-                    futures[executor.submit(_process_one, root, output, next_relative, password, algorithm, strength, inverse, compatible)] = next_relative
-                break
-    if cancel_event is not None and cancel_event.is_set() and completed < len(plan.files):
-        result.cancelled = True
+                result.elapsed = time.perf_counter() - started
+                stopping = cancel_event is not None and cancel_event.is_set()
+                _report(progress, result.completed / result.total, _batch_progress(result, stopping))
     return result

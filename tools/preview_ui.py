@@ -11,6 +11,7 @@ from unittest import mock
 
 from PIL import ImageGrab
 
+from confusing_images import __version__
 from confusing_images.gui import ImageToolApp
 from tools.validate_release import make_example
 
@@ -53,7 +54,8 @@ def main() -> None:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
-    folder = ROOT / "doc" / "validation" / "ui-0.8.0"
+    # 按版本隔离运行截图，避免复测时覆盖旧版基线。
+    folder = ROOT / "build" / f"ui-{__version__}"
     folder.mkdir(parents=True, exist_ok=True)
     source = folder / "山水示例.png"
     make_example().save(source)

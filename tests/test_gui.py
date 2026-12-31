@@ -389,19 +389,29 @@ class GuiTests(unittest.TestCase):
 
     def test_batch_directory_scan_and_auto_save(self) -> None:
         """文件夹模式列出图片，全选后处理，完成后显示统计。"""
+        (Path(self.directory.name) / "clip.avi").write_bytes(b"RIFF" + bytes(4) + b"AVI ")
         self.app.load_directory(Path(self.directory.name))
         self.wait_idle()
         self.assertIsNotNone(self.app.batch_plan)
         self.assertIsNone(self.app.input_image)
         self.assertEqual(len(self.app.batch_plan.files), 1)
+        self.assertEqual(self.app.batch_plan.videos_skipped, 1)
+        self.assertTrue(self.app.fast_png.get())
+        self.assertEqual(self.app.fast_png_check.winfo_manager(), "pack")
+        self.app.fast_png.set(False)
         self.assertFalse(self.app.batch_plan.output_directory.exists())
         self.select_all_files()
         self.app.password.set("batch key")
-        with mock.patch("confusing_images.gui.messagebox.askokcancel", return_value=True):
+        with mock.patch("confusing_images.gui.messagebox.askokcancel", return_value=True) as confirm:
             self.app.process_image()
             self.assertEqual(str(self.app.folder_button["state"]), "disabled")
+            self.assertEqual(str(self.app.fast_png_check["state"]), "disabled")
+            self.assertIn("标准无损", confirm.call_args.args[1])
             self.wait_idle()
         result = self.app.batch_result
+        self.assertEqual(str(self.app.fast_png_check["state"]), "normal")
+        self.assertIn("张/秒", self.app.result_preview.detail["text"])
+        self.assertEqual(result.videos_skipped, 1)
         self.assertEqual((result.succeeded, result.failed), (1, 0))
         self.assertTrue((result.output_directory / "输入图片.png").is_file())
         self.assertEqual(str(self.app.save_button["state"]), "disabled")
@@ -540,6 +550,7 @@ class GuiTests(unittest.TestCase):
         self.app.load_path(self.input_path)
         self.wait_idle()
         self.assertIsNone(self.app.batch_plan)
+        self.assertFalse(self.app.fast_png_check.winfo_manager())
         self.assertIsNotNone(self.app.input_image)
         self.assertEqual(str(self.app.process_button["text"]), "开始混淆")
         self.assertNotIn("自动保存", self.app.result_preview._empty_text)

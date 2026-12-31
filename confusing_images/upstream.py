@@ -7,6 +7,8 @@ Copyright (c) 2025 uiloalxise，MIT 许可证，完整声明见 third_party.py�
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import Future
 import hashlib
 import math
 import re
@@ -130,30 +132,49 @@ def _random_order(width: int, key: str) -> np.ndarray:
     return order
 
 
-_gilbert_cache: dict[tuple[int, int], np.ndarray] = {}
+_PATH_CACHE_BYTES = 128 * 1024 * 1024
+_FRAGMENT_PIXELS = 4096
+_gilbert_cache: OrderedDict[tuple[int, int], np.ndarray] = OrderedDict()
+_building_paths: dict[tuple[int, int], Future] = {}
 _gilbert_cache_lock = threading.Lock()
 
 
 def _gilbert_path_uncached(width: int, height: int, progress: Callable | None) -> np.ndarray:
-    """复现原项目广义 Hilbert/Gilbert 曲线，使用数组批量输出直线段。"""
-    positions = np.empty(width * height, dtype=np.intp)
+    """保留原版曲线访问顺序，按相同形状和方向复用已写入的短路径。"""
+    count = width * height
+    dtype = np.int32 if count <= 2 ** 31 else np.intp
+    positions = np.empty(count, dtype=dtype)
+    fragments = dict()
     position = 0
-    next_report = 0
+    next_report = 65_536
 
     def generate(x: int, y: int, ax: int, ay: int, bx: int, by: int) -> None:
-        """按原 Java floorDiv 规则递归划分空间填充曲线。"""
+        """只对首次出现的有向矩形递归，其余通过平移原有索引写入目标区。"""
         nonlocal position, next_report
         w, h = abs(ax + ay), abs(bx + by)
+        area = w * h
+        origin = x + y * width
+        if area <= _FRAGMENT_PIXELS:
+            # 同一有向矩形的访问次序与起点无关，直接引用目标数组中已完成的片段。
+            shape = (ax, ay, bx, by)
+            previous = fragments.get(shape)
+            if previous is not None:
+                start, base = previous
+                np.add(positions[start:start + area], origin - base, out=positions[position:position + area])
+                position += area
+                return
+            # 子矩形面积严格递减，同形状再次出现时该片段必已完整写入。
+            fragments[shape] = (position, origin)
+        if position >= next_report:
+            _report(progress, 0.7 * position / count, "正在生成 Gilbert 曲线路径")
+            next_report = position + 65_536
         dax, day = (ax > 0) - (ax < 0), (ay > 0) - (ay < 0)
         dbx, dby = (bx > 0) - (bx < 0), (by > 0) - (by < 0)
         if h == 1 or w == 1:
             length = w if h == 1 else h
             dx, dy = (dax, day) if h == 1 else (dbx, dby)
-            positions[position:position + length] = x + y * width + np.arange(length, dtype=np.intp) * (dx + dy * width)
+            positions[position:position + length] = origin + np.arange(length, dtype=dtype) * (dx + dy * width)
             position += length
-            if position >= next_report:
-                _report(progress, 0.7 * position / len(positions), "正在生成 Gilbert 曲线路径")
-                next_report = position + 65_536
             return
         ax2, ay2, bx2, by2 = ax // 2, ay // 2, bx // 2, by // 2
         w2, h2 = abs(ax2 + ay2), abs(bx2 + by2)
@@ -179,20 +200,37 @@ def _gilbert_path_uncached(width: int, height: int, progress: Callable | None) -
 
 
 def _gilbert_positions(width: int, height: int, progress: Callable | None) -> np.ndarray:
-    """按尺寸缓存曲线路径，同一尺寸的图片只计算一次，复用不随密钥变化的结果。"""
+    """同尺寸共享一次生成结果，不同尺寸并行，按最近使用顺序限制常驻缓存字节数。"""
     key = (width, height)
-    cached = _gilbert_cache.get(key)
-    if cached is not None:
-        return cached
     with _gilbert_cache_lock:
         cached = _gilbert_cache.get(key)
-        if cached is None:
-            cached = _gilbert_path_uncached(width, height, progress)
-            # 限定缓存条目，避免批量处理大量不同尺寸时无限占用内存。
-            if len(_gilbert_cache) >= 64:
-                _gilbert_cache.pop(next(iter(_gilbert_cache)))
-            _gilbert_cache[key] = cached
-        return cached
+        if cached is not None:
+            _gilbert_cache.move_to_end(key)
+            return cached
+        pending = _building_paths.get(key)
+        owner = pending is None
+        if owner:
+            pending = _building_paths[key] = Future()
+    if not owner:
+        return pending.result()
+    try:
+        path = _gilbert_path_uncached(width, height, progress)
+        path.flags.writeable = False
+        if path.nbytes <= _PATH_CACHE_BYTES:
+            with _gilbert_cache_lock:
+                # 修复仅按条数缓存大图时内存持续增长的问题，超预算单图用完即释放。
+                used = sum(item.nbytes for item in _gilbert_cache.values())
+                while _gilbert_cache and (used + path.nbytes > _PATH_CACHE_BYTES or len(_gilbert_cache) >= 64):
+                    used -= _gilbert_cache.popitem(last=False)[1].nbytes
+                _gilbert_cache[key] = path
+        pending.set_result(path)
+        return path
+    except BaseException as error:
+        pending.set_exception(error)
+        raise
+    finally:
+        with _gilbert_cache_lock:
+            del _building_paths[key]
 
 
 def _tomato(pixels: np.ndarray, key: str, inverse: bool, progress: Callable | None) -> np.ndarray:
@@ -210,10 +248,17 @@ def _tomato(pixels: np.ndarray, key: str, inverse: bool, progress: Callable | No
         offset = lower + int(raw - lower >= 0.5)
     offset %= count
     positions = _gilbert_positions(width, height, progress)
-    flat = pixels.reshape(count, channels)
-    result = np.empty_like(flat)
-    result[positions] = np.roll(flat[positions], -offset if inverse else offset, axis=0)
-    return result.reshape(pixels.shape)
+    # 将 RGB/RGBA 视为整像素搬移，按循环移位的两个连续区间分段复制，避免整图 roll 副本。
+    shift = (-offset if inverse else offset) % count
+    flat = pixels.view(f"V{channels}").reshape(count)
+    result = np.empty_like(pixels)
+    target = result.view(f"V{channels}").reshape(count)
+    for source, destination in ((positions[:count - shift], positions[shift:]),
+                                (positions[count - shift:], positions[:shift])):
+        for begin in range(0, len(source), 262_144):
+            block = slice(begin, begin + 262_144)
+            target[destination[block]] = np.take(flat, source[block])
+    return result
 
 
 def _pixel_transform(pixels: np.ndarray, key: str, inverse: bool, two_axes: bool, progress: Callable | None) -> np.ndarray:

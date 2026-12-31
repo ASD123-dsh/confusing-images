@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ctypes
-import os
 from pathlib import Path
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from . import __version__
 from .branding import create_icon
-from .batch import BatchPlan, BatchResult, collect_images, run_batch
+from .batch import BatchPlan, BatchResult, collect_images, format_duration, run_batch, worker_limit
 from .core import ALGORITHM, ImageToolError, METADATA_KEY, RESTORE_NOTE, RESTORE_STATUS, image_algorithm, image_requires_password, load_image, manual_restore_description, process_compatible, restore_selected_image, save_png, scramble_image
 from .upstream import ALGORITHMS
 from .ui_theme import ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, CANVAS, FONT, INK, MUTED, NAVY, SURFACE, configure_styles
@@ -31,8 +31,7 @@ COMPAT_NOTICE = "原项目兼容模式：没有像素或错误密钥校验；Sor
 
 def batch_worker_hint() -> str:
     """返回批量并行线程数说明，供确认对话框展示。"""
-    count = max(1, min(32, (os.cpu_count() or 1)))
-    return f"最多 {count} 个并行线程（按 CPU 核数）"
+    return f"最多 {worker_limit()} 张并行，按图片尺寸和可用内存自动调整"
 
 
 class FileListPanel(tk.Frame):
@@ -90,14 +89,16 @@ class FileListPanel(tk.Frame):
         """清空并按相对路径填充列表，默认全部不勾选。"""
         self._checked.clear()
         self._files.clear()
-        for child in self.tree.get_children():
-            self.tree.delete(child)
+        children = self.tree.get_children()
+        if children:
+            self.tree.delete(*children)
         for index, relative in enumerate(files):
             iid = f"file-{index}"
             self._files[iid] = relative
             self.tree.insert("", "end", iid=iid, values=("☐", relative.name, str(relative.parent) if str(relative.parent) != "." else "（根目录）"), tags=("odd" if index % 2 else "even",))
         self.path_text.set("点击文件名查看路径 · 可选中复制")
-        self._refresh()
+        # 新行已经带未勾选标记，避免导入后逐行重复读取和写入整张表。
+        self._update_counter()
 
     def set_placeholder(self, text: str) -> None:
         """列表为空时在标题下提示，不清除已有数据。"""
@@ -106,6 +107,10 @@ class FileListPanel(tk.Frame):
     def checked_files(self) -> list[Path]:
         """按原相对顺序返回勾选的文件相对路径。"""
         return [relative for iid, relative in self._files.items() if iid in self._checked]
+
+    def has_selection(self) -> bool:
+        """刷新操作按钮时只检查集合是否为空，避免勾选一次就遍历全部文件。"""
+        return bool(self._checked)
 
     def set_enabled(self, enabled: bool) -> None:
         """同步鼠标、键盘与全选控件，避免任务进行时列表仍能改变勾选。"""
@@ -158,8 +163,7 @@ class FileListPanel(tk.Frame):
         """更新勾选标记、统计和全选状态，并通知外部。"""
         for iid in self._files:
             mark = "☑" if iid in self._checked else "☐"
-            values = self.tree.item(iid, "values")
-            self.tree.item(iid, values=(mark, values[1], values[2]))
+            self.tree.set(iid, "check", mark)
         self._update_counter()
 
     def _update_counter(self) -> None:
@@ -204,7 +208,7 @@ class PreviewPanel(tk.Frame):
 
     def set_summary(self, result: BatchResult) -> None:
         """用数字卡片展示真实批量结果，已保存数量不等同于正确还原数量。"""
-        self.set_placeholder("批量结果", "自动保存 PNG · 完整路径见“批量详情”")
+        self.set_placeholder("批量结果", f"用时 {format_duration(result.elapsed)} · 平均 {result.average_speed:.2f} 张/秒")
         self._summary = result
         self._render()
 
@@ -317,6 +321,7 @@ class ImageToolApp(ttk.Frame):
         self.password = tk.StringVar()
         self.show_password = tk.BooleanVar(value=False)
         self.compatibility = tk.BooleanVar(value=False)
+        self.fast_png = tk.BooleanVar(value=True)
         self.algorithm_name = tk.StringVar(value=ALGORITHM_LABELS[DEFAULT_ALGORITHM])
         self.algorithm_hint = tk.StringVar()
         self.password_caption = tk.StringVar(value="口令（可选，留空即可处理）")
@@ -419,6 +424,7 @@ class ImageToolApp(ttk.Frame):
         tk.Label(heading, text="素材与预览", bg=SURFACE, fg=INK, font=(FONT, 11, "bold")).pack(side="left")
         self.workspace_mode = tk.Label(heading, text="单图模式", bg=ACCENT_SOFT, fg=ACCENT, padx=8, pady=2, font=(FONT, 9))
         self.workspace_mode.pack(side="right")
+        self.fast_png_check = ttk.Checkbutton(heading, text="快速保存 PNG（无损，文件可能更大）", variable=self.fast_png)
         source_row = tk.Frame(bar, bg=SURFACE)
         source_row.grid(row=1, column=0, sticky="ew", padx=18)
         source_row.columnconfigure(2, weight=1)
@@ -597,7 +603,7 @@ class ImageToolApp(ttk.Frame):
         )
         finished = self._restore_finished()
         self.algorithm_box.configure(state="disabled" if self._busy or auto_algorithm or finished else "readonly")
-        has_input = bool(self.file_list.checked_files()) if self.batch_plan is not None else self.input_image is not None
+        has_input = self.file_list.has_selection() if self.batch_plan is not None else self.input_image is not None
         verb = "还原" if restoring else "混淆"
         label = f"开始{'批量' if self.batch_plan is not None else ''}{verb}"
         if finished:
@@ -612,6 +618,7 @@ class ImageToolApp(ttk.Frame):
         self.stop_button.configure(state="normal" if can_stop else "disabled")
         # 修复处理中仍能逐行改选的问题：鼠标、空格和全选统一锁定。
         self.file_list.set_enabled(not self._busy)
+        self.fast_png_check.configure(state=state)
         self.workspace_mode.configure(text="批量模式" if self.batch_plan is not None else "单图模式")
         summary = self.result_preview._summary
         badge = "处理中" if self._busy else "准备就绪"
@@ -640,12 +647,14 @@ class ImageToolApp(ttk.Frame):
         """目录模式显示可勾选列表，隐藏单图预览。"""
         self.input_preview.grid_remove()
         self.file_list.grid()
+        self.fast_png_check.pack(side="right", padx=16)
         self.previews.columnconfigure(0, weight=3, uniform="batch")
         self.previews.columnconfigure(1, weight=2, uniform="batch")
 
     def _show_single_preview(self) -> None:
         """单图模式显示预览，隐藏文件列表。"""
         self.file_list.grid_remove()
+        self.fast_png_check.pack_forget()
         self.input_preview.grid()
         self.previews.columnconfigure(0, weight=1, uniform="preview")
         self.previews.columnconfigure(1, weight=1, uniform="preview")
@@ -706,13 +715,13 @@ class ImageToolApp(ttk.Frame):
             self.file_text.set(str(plan.source_directory))
             self._mode_changed()
             self.file_list.populate(list(plan.files))
-            self.file_list.set_placeholder(f"递归扫描 / 跳过 {plan.linked_entries_skipped} 个链接 / {len(plan.scan_errors)} 项扫描问题")
+            self.file_list.set_placeholder(f"跳过视频 {plan.videos_skipped:,} 个 · 链接 {plan.linked_entries_skipped:,} 个 · 扫描问题 {len(plan.scan_errors):,} 项")
             self._show_file_list()
             self.result_preview.set_placeholder("勾选图片后开始处理\n结果将自动保存为 PNG，保留层级、重名编号", "输出：所选目录 / confusing_images")
-            self.status.set(f"目录已载入 · 共 {len(plan.files)} 张图片 · 请在列表中勾选需要处理的图片")
+            self.status.set(f"目录已载入 · {len(plan.files):,} 张图片 · 跳过 {plan.videos_skipped:,} 个视频 · 请勾选要处理的图片")
             self._set_controls()
             if not plan.files:
-                messagebox.showinfo("没有可处理图片", "未找到 Pillow 解码器可读取的图片。输出目录和链接会自动排除。", parent=self.root)
+                messagebox.showinfo("没有可处理图片", f"未找到可读取的图片。已跳过 {plan.videos_skipped:,} 个视频，输出目录和链接会自动排除。", parent=self.root)
 
         self._run_task("正在扫描目录…", action, complete)
 
@@ -738,11 +747,13 @@ class ImageToolApp(ttk.Frame):
         # 仅处理勾选的子集，保持相对层级与输出目录约定不变。
         from dataclasses import replace
         subset_plan = replace(plan, files=tuple(selected))
+        fast_png = self.fast_png.get()
         confirmation = (
             f"将批量{verb} {len(selected)} 张图片（已从 {len(plan.files)} 张中勾选）。\n算法：{algorithm_text}\n"
             f"输入：{plan.source_directory}\n输出：{plan.output_directory}\n\n"
             "保留目录层级，重名自动编号，不覆盖原图或旧结果。\n"
-            f"多线程并行：{batch_worker_hint()}。"
+            f"已跳过 {plan.videos_skipped:,} 个视频。{batch_worker_hint()}。\n"
+            f"PNG 保存方式：{'快速无损（文件可能更大）' if fast_png else '标准无损'}。"
         )
         if compatible:
             confirmation += "\n\n原项目兼容模式没有错误密钥或像素校验。"
@@ -761,12 +772,13 @@ class ImageToolApp(ttk.Frame):
         self._clear_result()
         self._cancel_batch.clear()
         self._batch_running = True
+        self.result_preview.set_placeholder(f"正在批量{verb}\n共 {len(selected):,} 张图片", "结果自动保存为 PNG · 保留目录层级")
 
         def action(progress: Callable) -> BatchResult:
             """逐张处理并写入输出树，工作线程不持有 Tk 控件。"""
             return run_batch(
                 subset_plan, password, algorithm=algorithm, inverse=inverse,
-                compatible=compatible, progress=progress, cancel_event=self._cancel_batch,
+                compatible=compatible, progress=progress, cancel_event=self._cancel_batch, fast_png=fast_png,
             )
 
         def complete(result: BatchResult) -> None:
@@ -775,6 +787,7 @@ class ImageToolApp(ttk.Frame):
             self.progress.set(100 * result.completed / max(1, result.total))
             state = "已停止" if result.cancelled else "已完成"
             summary = f"批量{state} · 已保存 {result.succeeded}（未校验 {result.unverified}）· 失败 {result.failed} · 未处理 {result.total - result.completed}"
+            summary += f" · 跳过视频 {result.videos_skipped:,} 个 · 平均 {result.average_speed:.2f} 张/秒"
             self.result_preview.set_summary(result)
             self.status.set(summary + f" · 输出：{result.output_directory}")
             self._set_controls()
@@ -788,6 +801,7 @@ class ImageToolApp(ttk.Frame):
             self._cancel_batch.set()
             self.stop_button.configure(state="disabled")
             self.state_badge.configure(text="●  正在停止")
+            self.result_preview.detail.configure(text="等待已提交任务结束…")
             self.status.set("正在停止批量处理 · 等待已提交图片完成并汇总结果")
 
     def show_batch_details(self) -> None:
@@ -810,7 +824,8 @@ class ImageToolApp(ttk.Frame):
             f"输入：{result.source_directory}", f"输出：{result.output_directory}",
             f"共 {result.total} 张 / 成功 {result.succeeded} / 失败 {result.failed} / 未处理 {result.total - result.completed}",
             f"其中未校验尝试结果 {result.unverified} 张，不代表已正确恢复原图。",
-            f"跳过链接：{result.linked_entries_skipped} / 扫描问题：{len(result.scan_errors)}", "", "失败及扫描问题：",
+            f"用时 {format_duration(result.elapsed)} / 平均 {result.average_speed:.2f} 张/秒",
+            f"跳过视频：{result.videos_skipped} / 跳过链接：{result.linked_entries_skipped} / 扫描问题：{len(result.scan_errors)}", "", "失败及扫描问题：",
         ]
         lines.extend(result.errors + list(result.scan_errors) or ["无"])
         lines.extend(["", "未校验尝试说明："] + result.unverified_notes)
@@ -979,9 +994,17 @@ class ImageToolApp(ttk.Frame):
         self.status.set(text)
         self.progress.set(0)
         self._set_controls()
+        is_batch = self._batch_running
+        last_report = 0.0
 
         def report(value: float, message: str) -> None:
-            """将后台进度写入消息队列，不调用任何 Tk 方法。"""
+            """小图批次限制刷新频率，避免大量进度消息堆积拖慢界面。"""
+            nonlocal last_report
+            if is_batch:
+                now = time.monotonic()
+                if value < 1 and now - last_report < 0.1:
+                    return
+                last_report = now
             self._events.put(("progress", (value, message)))
 
         def worker() -> None:
@@ -1008,9 +1031,11 @@ class ImageToolApp(ttk.Frame):
                     fraction, text = value
                     self.progress.set(max(0, min(100, fraction * 100)))
                     if self._batch_running and self._cancel_batch.is_set():
-                        text = "正在停止 · " + text
+                        text = f"正在停止 · 已处理 {fraction:.1%} · 等待已提交图片完成"
                     self.status.set(text)
                     continue
+                if self._batch_running and kind == "error":
+                    self.result_preview.set_placeholder("批量处理未完成\n请检查输入和输出目录")
                 self._busy = False
                 self._batch_running = False
                 callback = self._on_success

@@ -30,7 +30,9 @@ KDF_ITERATIONS = 200_000
 MAX_METADATA_LENGTH = 524_288
 RESTORE_STATUS = "_confusing_images_restore_status"
 RESTORE_NOTE = "_confusing_images_restore_note"
-_IMAGE_IO_LOCK = threading.RLock()
+_IMAGE_IO_LOCK = threading.Lock()
+_active_readers = 0
+_previous_pixel_limit = None
 ProgressCallback = Callable[[float, str], None]
 
 
@@ -48,22 +50,30 @@ def _validate_size(width: int, height: int) -> None:
 
 @contextmanager
 def _open_image(path: str | Path):
-    """读取时临时关闭 Pillow 固定像素阈值，完成或异常后恢复其全局配置。"""
+    """仅在首个读者进入和最后一个读者退出时修改 Pillow 配置，允许并行解码。"""
+    global _active_readers, _previous_pixel_limit
     with _IMAGE_IO_LOCK:
-        previous = Image.MAX_IMAGE_PIXELS
-        try:
+        if _active_readers == 0:
+            _previous_pixel_limit = Image.MAX_IMAGE_PIXELS
             Image.MAX_IMAGE_PIXELS = None
-            with Image.open(path) as source:
-                yield source
-        finally:
-            Image.MAX_IMAGE_PIXELS = previous
+        _active_readers += 1
+    try:
+        with Image.open(path) as source:
+            yield source
+    finally:
+        with _IMAGE_IO_LOCK:
+            _active_readers -= 1
+            if _active_readers == 0:
+                Image.MAX_IMAGE_PIXELS = _previous_pixel_limit
 
 
 @lru_cache(maxsize=1)
 def supported_extensions() -> tuple[str, ...]:
     """从实际安装的 Pillow 读取解码扩展名，不维护人为格式白名单。"""
     Image.init()
-    return tuple(sorted(extension.lower() for extension, format_name in Image.registered_extensions().items() if format_name in Image.OPEN))
+    # Pillow 的 MPEG 插件只能识别流头，无法解码为静态图片。
+    return tuple(sorted(extension.lower() for extension, format_name in Image.registered_extensions().items()
+                        if format_name in Image.OPEN and format_name != "MPEG"))
 
 
 def is_image_candidate(path: str | Path) -> bool:
@@ -74,7 +84,7 @@ def is_image_candidate(path: str | Path) -> bool:
     try:
         with _open_image(path) as source:
             _validate_size(*source.size)
-            return True
+            return source.format != "MPEG"
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
         return False
 
@@ -96,11 +106,13 @@ def _normalize_image(image: Image.Image) -> Image.Image:
     return normalized
 
 
-def load_image(path: str | Path) -> Image.Image:
-    """按实际内容读取 Pillow 可解码的静态图片，不限制来源、后缀或固定尺寸。"""
+def load_image(path: str | Path, *, before_decode: Callable[[int, int], None] | None = None) -> Image.Image:
+    """读取静态图片，批量任务读到宽高后先申请内存额度，避免再次开文件。"""
     try:
         with _open_image(path) as source:
             _validate_size(*source.size)
+            if before_decode is not None:
+                before_decode(*source.size)
             if getattr(source, "n_frames", 1) != 1:
                 raise ImageToolError("当前处理静态图片，动画或多页文件请先导出所需单帧。")
             source.load()
@@ -502,8 +514,8 @@ def restore_selected_image(
     return result
 
 
-def save_png(image: Image.Image, path: str | Path, *, overwrite: bool = True) -> Path:
-    """原子保存 PNG；批量模式可禁止覆盖，并用 FileExistsError 报告重名。"""
+def save_png(image: Image.Image, path: str | Path, *, overwrite: bool = True, fast: bool = False) -> Path:
+    """原子保存 PNG，快速模式仅降低无损压缩级别，保留像素和完整参数。"""
     output = Path(path)
     if output.suffix.lower() != ".png":
         raise ImageToolError("结果只能保存为 .png，JPEG 等有损格式会破坏还原条件。")
@@ -521,6 +533,7 @@ def save_png(image: Image.Image, path: str | Path, *, overwrite: bool = True) ->
         image.save(
             temporary_path,
             format="PNG",
+            compress_level=1 if fast else -1,
             pnginfo=png_info,
             icc_profile=image.info.get("icc_profile"),
         )
